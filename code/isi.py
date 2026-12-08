@@ -3,9 +3,14 @@
 The index is built in three steps: normalization of each indicator, weighting
 of the indicators within each dimension, and aggregation of the dimension
 scores. The construction used in the paper is min-max normalization, CRITIC
-weights within dimensions and the arithmetic mean of the five dimension scores.
+weights within dimensions and a weighted sum of the five dimension scores, in
+which the weight of each dimension is its Shapley share of the R2 that the
+dimension scores add to a regression of kappa on season fixed effects.
 The alternative choices used in the sensitivity analysis are also implemented.
 """
+import itertools
+from math import factorial
+
 import numpy as np
 import pandas as pd
 
@@ -77,15 +82,56 @@ WEIGHTS = {"critic": critic_weights, "entropy": entropy_weights,
 
 
 # --------------------------------------------------------------------------
+# dimension weights: Shapley shares in the regression of kappa
+# --------------------------------------------------------------------------
+def r2_ols(y, *blocks):
+    """In-sample R2 of an OLS regression of y on an intercept and the blocks."""
+    X = np.column_stack([np.ones(len(y))] + [b for b in blocks if b is not None and np.size(b)])
+    b, *_ = np.linalg.lstsq(X, y, rcond=None)
+    return 1 - ((y - X @ b) ** 2).sum() / ((y - y.mean()) ** 2).sum()
+
+
+def shapley_r2(D, y, S):
+    """Exact Shapley decomposition of the R2 that the dimension scores D add to
+    the regression of y on the season dummies S, averaged over all orders of
+    entry. Returns the Shapley value of each dimension and the R2 of every
+    subset of dimensions (keys are frozensets of column names)."""
+    dims = list(D.columns)
+    k = len(dims)
+    y = np.asarray(y, dtype=float)
+    cache = {}
+    for size in range(k + 1):
+        for subset in itertools.combinations(dims, size):
+            cache[frozenset(subset)] = r2_ols(y, S, *[D[c].values for c in subset])
+    phi = {}
+    for j in dims:
+        rest = [c for c in dims if c != j]
+        phi[j] = sum(factorial(len(s)) * factorial(k - len(s) - 1) / factorial(k)
+                     * (cache[frozenset(s) | {j}] - cache[frozenset(s)])
+                     for size in range(k) for s in itertools.combinations(rest, size))
+    return pd.Series(phi), cache
+
+
+def shapley_weights(D, y, S):
+    """Dimension weights of the ISI: the Shapley shares, which sum to 1."""
+    phi, _ = shapley_r2(D, y, S)
+    return phi / phi.sum()
+
+
+# --------------------------------------------------------------------------
 # the construction used in the paper, usable inside cross-validation
 # --------------------------------------------------------------------------
 class ISIBuilder:
-    """Learn normalization ranges and CRITIC weights on one data set and apply
-    them to any other.
+    """Learn normalization ranges, CRITIC weights and dimension weights on one
+    data set and apply them to any other.
 
     framework : DataFrame with columns ``variable``, ``dimension`` and
                 ``direction`` ("+" if higher values mean higher susceptibility,
                 "-" otherwise), one row per indicator.
+
+    ``fit`` takes the indicators, kappa and the season dummies of the same
+    rows. The dimension weights are the Shapley shares of the dimension scores
+    in the regression of kappa on the season dummies and the five scores.
     """
 
     def __init__(self, framework):
@@ -101,7 +147,10 @@ class ISIBuilder:
         z[flip] = 1 - z[flip]
         return z
 
-    def fit(self, X):
+    def _scores(self, Z):
+        return pd.DataFrame({dim: (Z[w.index] * w).sum(axis=1) for dim, w in self.weights_.items()})
+
+    def fit(self, X, y, S):
         X = X[self.variables].astype(float)
         self.lo_, self.hi_ = X.min(), X.max()
         Z = self._normalize(X)
@@ -109,33 +158,39 @@ class ISIBuilder:
         for dim in self.dimensions:
             cols = self.framework.loc[self.framework["dimension"] == dim, "variable"].tolist()
             self.weights_[dim] = critic_weights(Z[cols])
+        self.dimension_weights_ = shapley_weights(self._scores(Z), y, S)
         return self
 
     def transform(self, X):
         """Return (normalized indicators, dimension scores, ISI)."""
         Z = self._normalize(X[self.variables].astype(float))
-        D = pd.DataFrame({dim: (Z[w.index] * w).sum(axis=1) for dim, w in self.weights_.items()})
-        return Z, D, D.mean(axis=1)
+        D = self._scores(Z)
+        return Z, D, (D * self.dimension_weights_[D.columns]).sum(axis=1)
 
     def weight_table(self):
-        """CRITIC weight of each indicator and its weight in the ISI."""
+        """CRITIC weight of each indicator, the weight of its dimension and
+        its weight in the ISI (the product of the two)."""
         rows = []
         for dim in self.dimensions:
             for var, w in self.weights_[dim].items():
                 rows.append({"dimension": dim, "variable": var, "direction": self.directions[var],
-                             "critic_weight": w, "weight_in_isi": w / len(self.dimensions)})
+                             "critic_weight": w, "dimension_weight": self.dimension_weights_[dim],
+                             "weight_in_isi": w * self.dimension_weights_[dim]})
         return pd.DataFrame(rows)
 
 
 # --------------------------------------------------------------------------
 # alternative constructions (sensitivity analysis)
 # --------------------------------------------------------------------------
-def build_index(X, framework, norm="minmax", within="critic", between="equal",
-                aggregation="arithmetic", drop_dimensions=(), drop_variables=()):
+def build_index(X, framework, norm="minmax", within="critic", between="shapley",
+                aggregation="arithmetic", drop_dimensions=(), drop_variables=(), y=None, S=None):
     """Build the dimension scores and the index under one set of choices.
 
-    between     : "equal", "critic", "entropy" or "count" (weights proportional
-                  to the number of indicators in each dimension)
+    between     : "shapley" (Shapley shares in the regression of y on the season
+                  dummies S and the dimension scores, recalculated for every
+                  construction; needs y and S), "equal", "critic", "entropy" or
+                  "count" (weights proportional to the number of indicators in
+                  each dimension)
     aggregation : "arithmetic" or "geometric" (weighted means of the scores)
     """
     f = NORMALIZATIONS[norm]
@@ -148,7 +203,11 @@ def build_index(X, framework, norm="minmax", within="critic", between="equal",
         cols = fw.loc[fw["dimension"] == dim, "variable"].tolist()
         scores[dim] = (Z[cols] * WEIGHTS[within](Z[cols])).sum(axis=1)
     D = pd.DataFrame(scores)
-    if between == "equal":
+    if between == "shapley":
+        if y is None or S is None:
+            raise ValueError("between='shapley' needs kappa (y) and the season dummies (S)")
+        w = shapley_weights(D, y, S)
+    elif between == "equal":
         w = pd.Series(1 / D.shape[1], index=D.columns)
     elif between == "count":
         n = pd.Series({dim: (fw["dimension"] == dim).sum() for dim in D.columns}, dtype=float)

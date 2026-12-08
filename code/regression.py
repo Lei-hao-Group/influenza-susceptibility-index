@@ -1,7 +1,4 @@
 """Regression, cross-validation and variance-decomposition utilities."""
-import itertools
-from math import factorial
-
 import numpy as np
 import pandas as pd
 from scipy import stats
@@ -11,19 +8,12 @@ from sklearn.linear_model import LinearRegression
 from sklearn.metrics import r2_score
 from sklearn.model_selection import KFold
 
-from isi import ISIBuilder
+from isi import ISIBuilder, r2_ols, shapley_r2
 
 
 def season_dummies(season):
     """Season fixed effects: one dummy per season, first season as reference."""
     return pd.get_dummies(season, drop_first=True).astype(float).values
-
-
-def r2_ols(y, *blocks):
-    """In-sample R2 of an OLS regression of y on an intercept and the blocks."""
-    X = np.column_stack([np.ones(len(y))] + [b for b in blocks if b is not None and np.size(b)])
-    b, *_ = np.linalg.lstsq(X, y, rcond=None)
-    return 1 - ((y - X @ b) ** 2).sum() / ((y - y.mean()) ** 2).sum()
 
 
 def ols_clustered(X, y, names, groups):
@@ -77,9 +67,9 @@ def partial_corr(x, y, z, method="spearman"):
 class ISIRegression(BaseEstimator, RegressorMixin):
     """kappa ~ season fixed effects + ISI (or dimension scores).
 
-    The normalization ranges and CRITIC weights are learned from the data
-    passed to ``fit`` only, so that in cross-validation the held-out data do
-    not enter the construction of the index.
+    The normalization ranges, CRITIC weights and dimension weights are learned
+    from the data passed to ``fit`` only, so that in cross-validation the
+    held-out data do not enter the construction of the index.
 
     X layout: the first len(framework) columns are the raw indicators in the
     order of the framework, the remaining columns are the season dummies.
@@ -105,8 +95,9 @@ class ISIRegression(BaseEstimator, RegressorMixin):
         X = np.asarray(X, dtype=float)
         n = len(self.framework)
         raw = pd.DataFrame(X[:, :n], columns=self.framework["variable"].tolist())
-        self.builder_ = ISIBuilder(self.framework).fit(raw)
-        self.coef_, *_ = np.linalg.lstsq(self._design(X), np.asarray(y, float), rcond=None)
+        y = np.asarray(y, float)
+        self.builder_ = ISIBuilder(self.framework).fit(raw, y, X[:, n:])
+        self.coef_, *_ = np.linalg.lstsq(self._design(X), y, rcond=None)
         return self
 
     def predict(self, X):
@@ -153,23 +144,14 @@ def variance_shares(y, province, season):
 
 def shapley_dimensions(D, y, S):
     """Exact Shapley decomposition of the R2 gained by adding the dimension
-    scores D to the season-only model, over all orders of entry."""
+    scores D to the season-only model, over all orders of entry, with the R2
+    each dimension adds when it enters alone and when it enters last."""
     dims = list(D.columns)
-    k = len(dims)
-    cache = {}
-    for size in range(k + 1):
-        for subset in itertools.combinations(dims, size):
-            cache[frozenset(subset)] = r2_ols(y, S, *[D[c].values for c in subset])
+    phi, cache = shapley_r2(D, y, S)
     base, full = cache[frozenset()], cache[frozenset(dims)]
-    rows = []
-    for j in dims:
-        rest = [c for c in dims if c != j]
-        value = sum(factorial(len(s)) * factorial(k - len(s) - 1) / factorial(k)
-                    * (cache[frozenset(s) | {j}] - cache[frozenset(s)])
-                    for size in range(k) for s in itertools.combinations(rest, size))
-        rows.append({"dimension": j, "shapley_r2": value, "shapley_share": value / (full - base),
-                     "r2_added_alone": cache[frozenset([j])] - base,
-                     "r2_added_last": full - cache[frozenset(dims) - {j}]})
+    rows = [{"dimension": j, "shapley_r2": phi[j], "shapley_share": phi[j] / (full - base),
+             "r2_added_alone": cache[frozenset([j])] - base,
+             "r2_added_last": full - cache[frozenset(dims) - {j}]} for j in dims]
     return pd.DataFrame(rows), cache
 
 
@@ -183,22 +165,21 @@ def forward_selection(cache, dims):
     return order
 
 
-def weight_sweep(D, y, S, grid=None):
+def weight_sweep(D, y, S, weights, grid=None, step=0.02):
     """R2 of the ISI model when the weight of one dimension goes from 0 to 0.6
-    and the other dimensions share the remaining weight equally. The slope is
-    the central difference at equal weights (0.2)."""
+    and the other dimensions share the remaining weight in proportion to their
+    weights in the ISI. The slope is the central difference (+/- step) at the
+    dimension's weight in the ISI."""
     grid = np.round(np.arange(0, .601, .02), 2) if grid is None else grid
-    k = D.shape[1]
-    i0 = int(np.where(np.isclose(grid, 1 / k))[0][0])
-    curves, slopes = {}, {}
-    for c in D.columns:
-        vals = []
-        for w in grid:
-            wt = pd.Series((1 - w) / (k - 1), index=D.columns)
-            wt[c] = w
-            vals.append(r2_ols(y, S, (D * wt).sum(axis=1).values))
-        curves[c] = np.array(vals)
-        slopes[c] = (vals[i0 + 1] - vals[i0 - 1]) / (grid[i0 + 1] - grid[i0 - 1])
+
+    def r2_at(c, w):
+        others = weights.drop(c)
+        wt = others / others.sum() * (1 - w)
+        wt[c] = w
+        return r2_ols(y, S, (D * wt[D.columns]).sum(axis=1).values)
+
+    curves = {c: np.array([r2_at(c, w) for w in grid]) for c in D.columns}
+    slopes = {c: (r2_at(c, weights[c] + step) - r2_at(c, weights[c] - step)) / (2 * step) for c in D.columns}
     return grid, curves, slopes
 
 

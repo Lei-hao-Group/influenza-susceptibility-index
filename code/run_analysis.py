@@ -64,9 +64,10 @@ def main_analysis(panel, framework, out):
     summary = {}
 
     # ---- index -----------------------------------------------------------
-    builder = ISIBuilder(framework).fit(panel)
+    builder = ISIBuilder(framework).fit(panel, y, S)
     Z, D, isi = builder.transform(panel)
     dims = list(D.columns)
+    w_dim = builder.dimension_weights_
     scores = pd.concat([panel[["province", "season", "kappa"]], D, isi.rename("ISI")], axis=1)
     scores.to_csv(os.path.join(out, "isi_scores.csv"), index=False)
     weights = builder.weight_table()
@@ -106,10 +107,12 @@ def main_analysis(panel, framework, out):
 
     # ---- contributions of the dimensions ---------------------------------
     shap, cache = shapley_dimensions(D, y, S)
-    shap["weight_in_isi"] = 1 / len(dims)
-    shap["share_of_isi_variance"] = [np.cov(D[c], isi)[0, 1] / len(dims) / isi.var() for c in dims]
-    grid, curves, slopes = weight_sweep(D, y, S)
-    shap["r2_slope_at_equal_weight"] = [slopes[c] for c in dims]
+    shap["weight_in_isi"] = [w_dim[c] for c in dims]
+    shap["share_of_isi_variance"] = [w_dim[c] * np.cov(D[c], isi)[0, 1] / isi.var() for c in dims]
+    grid, curves, slopes = weight_sweep(D, y, S, w_dim)
+    shap["r2_slope_at_isi_weight"] = [slopes[c] for c in dims]
+    shap["max_r2_in_sweep"] = [curves[c].max() for c in dims]
+    shap["weight_at_max_r2"] = [grid[int(np.argmax(curves[c]))] for c in dims]
     shap.to_csv(os.path.join(out, "dimension_contributions.csv"), index=False)
     pd.DataFrame({"weight": grid, **curves}).to_csv(os.path.join(out, "dimension_weight_sweep.csv"), index=False)
 
@@ -136,7 +139,7 @@ def main_analysis(panel, framework, out):
     # ---- composition of each province's ISI -----------------------------
     Dp = D.groupby(province).mean()
     Zp = Z.groupby(province).mean()
-    dim_dev = (Dp - Dp.mean()) / len(dims)
+    dim_dev = (Dp - Dp.mean()) * w_dim[dims]
     ind_dev = (Zp - Zp.mean()) * ind.set_index("variable")["weight_in_isi"]
     table = pm[["ISI", "kappa"]].join(Dp.add_prefix("score_")).join(dim_dev.add_prefix("contribution_"))
     table.sort_values("ISI", ascending=False).to_csv(os.path.join(out, "province_isi.csv"))
@@ -154,23 +157,24 @@ def sensitivity_analysis(panel, framework, out):
     S = season_dummies(panel["season"])
     X = np.column_stack([panel[variables].values.astype(float), S])
 
-    # ---- 96 constructions: 3 normalizations x 4 x 4 weightings x 2 aggregations
+    # ---- 120 constructions: 3 normalizations x 4 x 5 weightings x 2 aggregations
     rows = []
     for norm, within, between, agg in itertools.product(("minmax", "zscore", "rank"), ("critic", "entropy", "equal", "cv"),
-                                                        ("equal", "critic", "entropy", "count"), ("arithmetic", "geometric")):
-        _, index = build_index(panel, framework, norm, within, between, agg)
+                                                        ("shapley", "equal", "critic", "entropy", "count"),
+                                                        ("arithmetic", "geometric")):
+        _, index = build_index(panel, framework, norm, within, between, agg, y=y, S=S)
         rho, p = stats.spearmanr(index, y)
         rows.append(dict(normalization=norm, within=within, between=between, aggregation=agg, rho=rho, p=p))
     pd.DataFrame(rows).to_csv(os.path.join(out, "sensitivity_constructions.csv"), index=False)
 
     # ---- leaving out one indicator or one dimension ----------------------
-    base = stats.spearmanr(build_index(panel, framework)[1], y)[0]
+    base = stats.spearmanr(build_index(panel, framework, y=y, S=S)[1], y)[0]
     rows = []
     for v in variables:
-        rho = stats.spearmanr(build_index(panel, framework, drop_variables=(v,))[1], y)[0]
+        rho = stats.spearmanr(build_index(panel, framework, drop_variables=(v,), y=y, S=S)[1], y)[0]
         rows.append(dict(removed=v, kind="indicator", rho=rho, change=rho - base))
     for d in sorted(framework["dimension"].unique()):
-        rho = stats.spearmanr(build_index(panel, framework, drop_dimensions=(d,))[1], y)[0]
+        rho = stats.spearmanr(build_index(panel, framework, drop_dimensions=(d,), y=y, S=S)[1], y)[0]
         rows.append(dict(removed=d, kind="dimension", rho=rho, change=rho - base))
     pd.DataFrame(rows).to_csv(os.path.join(out, "sensitivity_leave_one_out.csv"), index=False)
 
@@ -181,7 +185,7 @@ def sensitivity_analysis(panel, framework, out):
         fw = framework.copy()
         if v is not None:
             fw.loc[fw["variable"] == v, "direction"] = fw.loc[fw["variable"] == v, "direction"].map({"+": "-", "-": "+"})
-        index = ISIBuilder(fw).fit(panel).transform(panel)[2].values
+        index = ISIBuilder(fw).fit(panel, y, S).transform(panel)[2].values
         rho, p = stats.spearmanr(index, y)
         prho, pp = partial_corr(index, y, north)
         cv = cv_r2(lambda: ISIRegression(fw, "isi"), X, y, folds=folds)

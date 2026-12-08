@@ -1,13 +1,15 @@
 # Influenza susceptibility index (ISI)
 
-Data and Python code for the manuscript "An influenza susceptibility index to
-characterize spatial heterogeneity in influenza transmission in China".
+Data and Python code for the manuscript "Relative contributions of
+environmental and socioeconomic factors to spatial heterogeneity in influenza
+transmission across China".
 
 The study estimates the influenza base transmission potential (kappa) of 30
 Chinese provinces in nine influenza seasons (2010/11 to 2018/19) with a
-specific humidity-driven SEIRS model. It then builds an influenza
-susceptibility index from 28 province-level indicators in five dimensions and
-relates the index to kappa.
+specific humidity-driven SEIRS model. It then decomposes the variation in
+kappa explained by 28 province-level indicators in five dimensions and builds
+an influenza susceptibility index (ISI) that weights each dimension by its
+Shapley share of the explained variance.
 
 ## Contents
 
@@ -33,16 +35,16 @@ provided by the Chinese National Influenza Center.
   the week), `ili_plus`. 30 provinces, week 40 of 2010 to week 39 of 2019.
 - `province_season_indicators.csv`: all 28 indicator values for the 30 study
   provinces in each of the nine seasons (270 rows). `season` is the starting
-  year, from 2010 (2010/11) to 2018 (2018/19). The 28 indicator columns retain
-  the values and units used in the paper. The file has 30 columns: `province`,
-  `season` and the 28 indicators. All 28 indicators are populated in every row.
+  year, from 2010 (2010/11) to 2018 (2018/19). The file has 30 columns:
+  `province`, `season` and the 28 indicators. All 28 indicators are populated
+  in every row.
 
 The indicators come from the China Statistical Yearbook (2011 to 2019
-editions), the 2010 and 2020 population censuses and ERA5. Table S1 of the
-paper gives their sources. `code/study_config.py` defines each indicator's
-dimension, direction and source, the four direction reversals used in the
-sensitivity analysis, and the provinces' north/south and cross-validation
-groups.
+editions), the 2010 and 2020 population censuses and ERA5. Table 1 of the
+paper gives the source of each indicator. `code/study_config.py` defines each
+indicator's dimension, direction and source, the four direction reversals used
+in the sensitivity analysis, and the provinces' north/south and
+cross-validation groups.
 
 The SEIRS model takes daily ILI+ and daily specific humidity as inputs.
 Supply the daily ILI+ file through `--ili`, with the columns `province`,
@@ -92,24 +94,27 @@ python run_analysis.py --kappa fits/kappa_estimates.csv --out results
 Output tables in `results/`:
 
 - `summary.csv`: correlations of the ISI with kappa, variance shares, in-sample
-  and cross-validated R2
+  and cross-validated R2 (in cross-validation the normalization ranges, CRITIC
+  weights and dimension weights are estimated from the training folds only)
 - `isi_scores.csv`, `province_isi.csv`: the index and dimension scores by
   province-season and by province
 - `regression_coefficients.csv`: coefficients with province-clustered standard
   errors
 - `dimension_contributions.csv`, `forward_selection.csv`,
-  `dimension_weight_sweep.csv`: contributions of the five dimensions
+  `dimension_weight_sweep.csv`: contributions of the five dimensions; the
+  `weight_in_isi` column holds the dimension weights of the ISI
 - `indicator_contributions.csv`, `province_indicator_contributions.csv`:
   weights and contributions of the 28 indicators
 - `sensitivity_constructions.csv`, `sensitivity_leave_one_out.csv`,
-  `sensitivity_direction.csv`: the 96 alternative constructions, leave-one-out
-  results and direction reversals
+  `sensitivity_direction.csv`: the 120 alternative constructions, leave-one-out
+  results and direction reversals (the dimension weights are recalculated for
+  each)
 
 ## Reproducibility
 
 Random seeds are fixed. MCMC seeds are derived from the province name and
-season, and the random cross-validation splits follow the row order of the
-panel file.
+season, and the random cross-validation splits follow the row order of
+`province_season_indicators.csv`.
 
 ## License
 
